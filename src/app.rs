@@ -1146,12 +1146,6 @@ impl App {
                 let prompt = Prompt::new(label);
                 self.prompt = Some((PromptKind::Rename, prompt));
             }
-            PromptSpec::Substitute(_) => {
-                self.set_message(
-                    StatusLevel::Warn,
-                    ":substitute is not implemented; use :grep to find and edit by hand",
-                );
-            }
         }
         self.needs_redraw = true;
     }
@@ -1749,6 +1743,18 @@ impl App {
             Command::Editor(cmd) => {
                 let area = self.last_frame;
                 let intents = self.editor.run_cmd(cmd, area);
+                self.apply_intents(intents);
+            }
+            Command::Substitute {
+                range,
+                pattern,
+                replacement,
+                global,
+                ignore_case,
+            } => {
+                let intents =
+                    self.editor
+                        .substitute_text(range, &pattern, &replacement, global, ignore_case);
                 self.apply_intents(intents);
             }
             Command::Open { path, split } => {

@@ -108,8 +108,6 @@ pub enum PromptSpec {
     Diagnostics(DiagnosticScope),
     /// Rename the symbol under the cursor; `symbol` names it in the label.
     Rename { symbol: String },
-    /// `:substitute` — a second argument line.
-    Substitute(String),
 }
 
 /// A register holding yanked or deleted text.
@@ -1752,7 +1750,15 @@ impl Editor {
             Cmd::ClosePane => intents.extend(self.close_pane()),
             // ---- prompts ----
             Cmd::CommandMode => {
-                intents.push(Intent::OpenPrompt(PromptSpec::Command(String::new())))
+                // In visual mode the command line opens on the selection's
+                // own range: `:'<,'>s/foo/bar/` runs `:s` over what was
+                // selected, the way vim does.
+                let initial = if self.mode.is_visual() {
+                    "'<,'>".to_string()
+                } else {
+                    String::new()
+                };
+                intents.push(Intent::OpenPrompt(PromptSpec::Command(initial)))
             }
             // The prompt starts empty: once a search has been submitted the
             // previous term is what `n`/`N` repeat, not what the next `/`
@@ -3348,6 +3354,112 @@ impl Editor {
         vec![Intent::EnsureVisible]
     }
 
+    /// `:substitute` — replace text in a range.
+    ///
+    /// The range selects the lines vim would act on: the visual selection,
+    /// the cursor line, a line or line range, or the whole buffer.  Without
+    /// the `g` flag the first match per line is replaced; with it every match
+    /// in the range is.  The whole run is one undo step, and the visual
+    /// selection (if any) is collapsed and the editor left in normal mode, as
+    /// vim does for a `:` command.
+    pub fn substitute_text(
+        &mut self,
+        range: crate::command::SubstituteRange,
+        pattern: &str,
+        replacement: &str,
+        global: bool,
+        ignore_case: bool,
+    ) -> Vec<Intent> {
+        let Some(buffer_id) = self.current_buffer_id() else {
+            return vec![Intent::Message(
+                StatusLevel::Warn,
+                "no buffer to edit".into(),
+            )];
+        };
+        let (spans, visual) = {
+            let visual = self.mode.is_visual();
+            let spans = if matches!(range, crate::command::SubstituteRange::Visual) {
+                // The visual selection already carries the precise region
+                // (whole lines for linewise mode, the selected text otherwise);
+                // reuse the region operators use.
+                let region = self.selection_region();
+                region
+                    .spans
+                    .iter()
+                    .copied()
+                    .filter(|span| !span.is_empty())
+                    .collect::<Vec<_>>()
+            } else {
+                let Some(buffer) = self.buffer(buffer_id) else {
+                    return vec![Intent::Message(
+                        StatusLevel::Warn,
+                        "no buffer to edit".into(),
+                    )];
+                };
+                match substitute_range_spans(buffer, range, self.cursor()) {
+                    Ok(spans) => spans,
+                    Err(message) => {
+                        return vec![Intent::Message(StatusLevel::Warn, message)];
+                    }
+                }
+            };
+            if spans.is_empty() {
+                return vec![Intent::Message(
+                    StatusLevel::Warn,
+                    "nothing to substitute: the selection is empty".into(),
+                )];
+            }
+            (spans, visual)
+        };
+        let mut changes = Vec::new();
+        let mut replaced = 0usize;
+        {
+            let Some(buffer) = self.buffer(buffer_id) else {
+                return vec![Intent::Message(
+                    StatusLevel::Warn,
+                    "no buffer to edit".into(),
+                )];
+            };
+            for span in &spans {
+                for change in
+                    substitute_changes(buffer, *span, pattern, replacement, global, ignore_case)
+                {
+                    changes.push(change);
+                    replaced += 1;
+                }
+            }
+        }
+        // Exiting the visual selection happens on every run, not only a
+        // successful one: vim leaves visual mode when `:` runs, and a stale
+        // selection would paint a highlight in normal mode afterwards.
+        if visual {
+            self.leave_visual();
+        }
+        if replaced == 0 {
+            let cursor = self.cursor();
+            self.set_cursor(cursor);
+            return vec![Intent::Message(
+                StatusLevel::Warn,
+                format!("no matches for \"{pattern}\""),
+            )];
+        }
+        self.apply(changes, ChangeGroup::Command);
+        // The mapped selection is wide in visual mode; the caret is what vim
+        // leaves behind once the command completes.
+        let cursor = self.cursor();
+        self.set_cursor(cursor);
+        vec![
+            Intent::Message(
+                StatusLevel::Info,
+                format!(
+                    "{replaced} replacement{}",
+                    if replaced == 1 { "" } else { "s" }
+                ),
+            ),
+            Intent::EnsureVisible,
+        ]
+    }
+
     /// Apply a set of server-supplied edits to `id` as one undo step.
     ///
     /// The edits arrive as byte spans in the text the server was told about, so
@@ -3693,6 +3805,109 @@ fn clamp_cursor_insert(buffer: &Buffer, position: usize) -> usize {
 fn on_empty_line(buffer: &Buffer, position: usize) -> bool {
     let line = buffer.line_of(position);
     buffer.line_start(line) == buffer.line_end(line)
+}
+
+/// The byte range of one line, excluding the line break.
+fn line_span(buffer: &Buffer, line: usize) -> Span {
+    let line = line.min(buffer.line_count().saturating_sub(1));
+    Span::new(buffer.line_start(line), buffer.line_end(line))
+}
+
+/// Resolve a `:substitute` range (any but the visual one — the editor knows
+/// the selection) to the spans vim would act on.  An out-of-range bound is an
+/// error, the way vim reports it, rather than a silent clamp.
+fn substitute_range_spans(
+    buffer: &Buffer,
+    range: crate::command::SubstituteRange,
+    cursor: usize,
+) -> Result<Vec<Span>, String> {
+    use crate::command::SubstituteRange;
+    let last = buffer.display_line_count().saturating_sub(1);
+    match range {
+        SubstituteRange::Buffer => Ok(vec![Span::new(0, buffer.len_bytes())]),
+        SubstituteRange::CurrentLine => {
+            let line = buffer.line_of(cursor).min(last);
+            Ok(vec![line_span(buffer, line)])
+        }
+        SubstituteRange::CurrentToLastLine => {
+            let first = buffer.line_of(cursor).min(last);
+            Ok(vec![Span::new(
+                buffer.line_start(first),
+                buffer.line_end(last),
+            )])
+        }
+        SubstituteRange::LastLine => Ok(vec![line_span(buffer, last)]),
+        SubstituteRange::Line(n) => {
+            if n >= 1 && n <= buffer.display_line_count() {
+                let line = n.saturating_sub(1);
+                Ok(vec![line_span(buffer, line)])
+            } else {
+                Err(format!("line {n} out of range"))
+            }
+        }
+        SubstituteRange::Lines(first, second) => {
+            if first == 0 || first > buffer.display_line_count() {
+                return Err(format!("line {first} out of range"));
+            }
+            let last_line = if second == 0 {
+                last
+            } else {
+                if second > buffer.display_line_count() {
+                    return Err(format!("line {second} out of range"));
+                }
+                second.saturating_sub(1)
+            };
+            if first.saturating_sub(1) > last_line {
+                return Err(format!("line range {first},{second} is empty"));
+            }
+            Ok(vec![Span::new(
+                buffer.line_start(first.saturating_sub(1)),
+                buffer.line_end(last_line),
+            )])
+        }
+        SubstituteRange::Visual => Err("the visual range is resolved by the editor".into()),
+    }
+}
+
+/// The changes a substitute run applies: one per match, with the first match
+/// per line when the `g` flag is absent (vim's default).
+fn substitute_changes(
+    buffer: &Buffer,
+    span: Span,
+    pattern: &str,
+    replacement: &str,
+    global: bool,
+    ignore_case: bool,
+) -> Vec<Change> {
+    if span.is_empty() {
+        return Vec::new();
+    }
+    let first_line = buffer.line_of(span.start);
+    let last_line = buffer
+        .line_of(span.end.saturating_sub(1).max(span.start))
+        .max(first_line);
+    let mut changes = Vec::new();
+    for line in first_line..=last_line {
+        let line_start = buffer.line_start(line);
+        let line_end = buffer.line_end(line);
+        let start = span.start.max(line_start);
+        let end = span.end.min(line_end);
+        if start >= end {
+            continue;
+        }
+        let mut from = start;
+        while let Some(found) = buffer.find(pattern, from, end, !ignore_case) {
+            if found.is_empty() {
+                break;
+            }
+            changes.push(Change::replace(found, replacement));
+            if !global {
+                break;
+            }
+            from = found.end;
+        }
+    }
+    changes
 }
 
 fn clamped_to_buffer(buffer: Option<&Buffer>, selection: Selection) -> Selection {
@@ -4530,6 +4745,256 @@ mod tests {
         fixture.feed("ggVjd");
         assert_eq!(fixture.text(), "three\n");
         assert_eq!(fixture.editor.mode, Mode::Normal);
+    }
+
+    #[test]
+    fn substitute_replaces_first_match_per_line_by_default() {
+        // Vim's default: the first match on each line of the range, `g`
+        // turns it into every match.
+        let mut fixture = Fixture::new("foo bar foo\nfoo baz\n");
+        let intents = fixture.editor.substitute_text(
+            crate::command::SubstituteRange::Buffer,
+            "foo",
+            "qux",
+            false,
+            false,
+        );
+        assert_eq!(fixture.text(), "qux bar foo\nqux baz\n");
+        assert!(intents.iter().any(|intent| matches!(
+            intent,
+            Intent::Message(StatusLevel::Info, text) if text.contains("2 replacements")
+        )));
+    }
+
+    #[test]
+    fn substitute_with_global_replaces_every_match() {
+        let mut fixture = Fixture::new("foo bar foo\nfoo baz\n");
+        fixture.editor.substitute_text(
+            crate::command::SubstituteRange::Buffer,
+            "foo",
+            "qux",
+            true,
+            false,
+        );
+        assert_eq!(fixture.text(), "qux bar qux\nqux baz\n");
+    }
+
+    #[test]
+    fn substitute_respects_the_range_and_ignores_case_on_i() {
+        // `%` covers the buffer; a bare `:s/foo/bar/` touches the cursor line
+        let mut fixture = Fixture::new("Foo one\nfoo two\nFoo three\n");
+        fixture.feed("j");
+        fixture.editor.substitute_text(
+            crate::command::SubstituteRange::CurrentLine,
+            "foo",
+            "bar",
+            true,
+            true,
+        );
+        assert_eq!(fixture.text(), "Foo one\nbar two\nFoo three\n");
+
+        // A line range clips to its lines.
+        let mut fixture = Fixture::new("foo\nfoo\nfoo\n");
+        fixture.editor.substitute_text(
+            crate::command::SubstituteRange::Lines(2, 3),
+            "foo",
+            "bar",
+            true,
+            false,
+        );
+        assert_eq!(fixture.text(), "foo\nbar\nbar\n");
+    }
+
+    #[test]
+    fn substitute_reports_when_the_pattern_never_matches() {
+        let mut fixture = Fixture::new("alpha beta\n");
+        let intents = fixture.editor.substitute_text(
+            crate::command::SubstituteRange::Buffer,
+            "zzz",
+            "qux",
+            true,
+            false,
+        );
+        assert_eq!(fixture.text(), "alpha beta\n");
+        assert!(intents.iter().any(|intent| matches!(
+            intent,
+            Intent::Message(StatusLevel::Warn, text) if text.contains("no matches")
+        )));
+    }
+
+    #[test]
+    fn substitute_exits_visual_mode_like_vim_does() {
+        let mut fixture = Fixture::new("alpha beta\nbeta gamma\n");
+        fixture.feed("ggVjj");
+        assert_eq!(fixture.editor.mode, Mode::Visual(VisualKind::Line));
+        fixture.editor.substitute_text(
+            crate::command::SubstituteRange::Visual,
+            "beta",
+            "delta",
+            true,
+            false,
+        );
+        assert_eq!(fixture.text(), "alpha delta\ndelta gamma\n");
+        assert_eq!(fixture.editor.mode, Mode::Normal);
+    }
+
+    #[test]
+    fn substitute_works_on_a_characterwise_selection() {
+        let mut fixture = Fixture::new("foo bar foo\n");
+        let mut selection = Selection::point(0);
+        selection.set_primary_span(Span::new(0, 3), Dir::Forward);
+        fixture.editor.set_selection(selection);
+        fixture.editor.mode = Mode::Visual(VisualKind::Char);
+        fixture.editor.substitute_text(
+            crate::command::SubstituteRange::Visual,
+            "foo",
+            "quux",
+            true,
+            false,
+        );
+        assert_eq!(fixture.text(), "quux bar foo\n");
+        assert_eq!(fixture.editor.mode, Mode::Normal);
+    }
+
+    #[test]
+    fn substitute_in_visual_mode_collapses_the_stale_selection() {
+        // After a visual substitute the selection is a plain caret, so the
+        // highlight does not linger in normal mode.
+        let mut fixture = Fixture::new("alpha beat beta\n");
+        // Select "be" inside "beat".
+        let mut selection = Selection::point(6);
+        selection.set_primary_span(Span::new(6, 8), Dir::Forward);
+        fixture.editor.set_selection(selection);
+        fixture.editor.mode = Mode::Visual(VisualKind::Char);
+        fixture.editor.substitute_text(
+            crate::command::SubstituteRange::Visual,
+            "be",
+            "xy",
+            true,
+            false,
+        );
+        assert_eq!(fixture.text(), "alpha xyat beta\n");
+        let selection = fixture.editor.selection();
+        assert!(selection.is_cursor(), "{selection:?}");
+    }
+
+    #[test]
+    fn substitute_on_the_last_line_and_on_a_plain_line_number() {
+        let mut fixture = Fixture::new("alpha\nbeta\nbeta gamma\n");
+        fixture.editor.substitute_text(
+            crate::command::SubstituteRange::LastLine,
+            "beta",
+            "qux",
+            true,
+            false,
+        );
+        assert_eq!(fixture.text(), "alpha\nbeta\nqux gamma\n");
+
+        let mut fixture = Fixture::new("alpha\nbeta\nbeta gamma\n");
+        fixture.editor.substitute_text(
+            crate::command::SubstituteRange::Line(2),
+            "beta",
+            "qux",
+            true,
+            false,
+        );
+        assert_eq!(fixture.text(), "alpha\nqux\nbeta gamma\n");
+    }
+
+    #[test]
+    fn substitute_reports_a_range_that_is_out_of_bounds() {
+        let mut fixture = Fixture::new("one\ntwo\n");
+        let intents = fixture.editor.substitute_text(
+            crate::command::SubstituteRange::Line(9),
+            "one",
+            "x",
+            true,
+            false,
+        );
+        assert!(intents.iter().any(|intent| matches!(
+            intent,
+            Intent::Message(StatusLevel::Warn, text) if text.contains("9")
+        )));
+        let intents = fixture.editor.substitute_text(
+            crate::command::SubstituteRange::Lines(2, 1),
+            "one",
+            "x",
+            true,
+            false,
+        );
+        assert!(
+            intents
+                .iter()
+                .any(|intent| matches!(intent, Intent::Message(StatusLevel::Warn, _)))
+        );
+        assert_eq!(fixture.text(), "one\ntwo\n");
+    }
+
+    #[test]
+    fn substitute_handles_multibyte_text() {
+        let mut fixture = Fixture::new("héllo world héllo\n");
+        fixture.editor.substitute_text(
+            crate::command::SubstituteRange::Buffer,
+            "héllo",
+            "world",
+            true,
+            false,
+        );
+        assert_eq!(fixture.text(), "world world world\n");
+    }
+
+    #[test]
+    fn substitute_in_normal_mode_is_one_undo_step() {
+        let mut fixture = Fixture::new("foo foo\nbar\n");
+        fixture.editor.substitute_text(
+            crate::command::SubstituteRange::Buffer,
+            "foo",
+            "qux",
+            true,
+            false,
+        );
+        assert_eq!(fixture.text(), "qux qux\nbar\n");
+        fixture.feed("u");
+        assert_eq!(fixture.text(), "foo foo\nbar\n");
+    }
+
+    #[test]
+    fn a_visual_command_line_opens_on_the_selection_range() {
+        // `:` inside visual mode pre-fills `'<,'>` — the selection's own
+        // range — which is what makes `:s` run over it.
+        let mut fixture = Fixture::new("alpha\nbeta\n");
+        fixture.feed("ggV");
+        let mut intents = Vec::new();
+        for key in keys::parse_key_sequence(":").expect(":") {
+            intents.extend(
+                fixture
+                    .editor
+                    .handle_key(key, &fixture.keymaps, fixture.area),
+            );
+        }
+        let initial = intents.iter().find_map(|intent| match intent {
+            Intent::OpenPrompt(PromptSpec::Command(initial)) => Some(initial.clone()),
+            _ => None,
+        });
+        assert_eq!(initial.as_deref(), Some("'<,'>"));
+    }
+
+    #[test]
+    fn a_plain_command_line_opens_empty() {
+        let mut fixture = Fixture::new("alpha\n");
+        let mut intents = Vec::new();
+        for key in keys::parse_key_sequence(":").expect(":") {
+            intents.extend(
+                fixture
+                    .editor
+                    .handle_key(key, &fixture.keymaps, fixture.area),
+            );
+        }
+        let initial = intents.iter().find_map(|intent| match intent {
+            Intent::OpenPrompt(PromptSpec::Command(initial)) => Some(initial.clone()),
+            _ => None,
+        });
+        assert_eq!(initial.as_deref(), Some(""));
     }
 
     #[test]

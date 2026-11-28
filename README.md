@@ -123,6 +123,7 @@ width at all while nothing is marked).
                    # `:set so=4`, `:set scroll-margin=4` and
                    # `:set editor.scroll-margin=4` all mean the same option
 :map [<lhs>]  :unmap <lhs>                              key bindings
+:s[ubstitute] [range]s/{pattern}/{replacement}/[flags]  replace text in a range
 :f[ind] [pattern]  :gr[ep] <pattern>                    search the project
 :diag[nostic] [next|prev|list] [buffer|project]   jump between or list diagnostics
 :fo[rmat]                                          run the language formatter
@@ -134,6 +135,14 @@ width at all while nothing is marked).
 
 `:palette` (also `Space p`) opens the same popup as `:` — one list, not two that
 differ slightly. `:map` prints the active bindings.
+
+`:substitute` replaces text in a range: `:s/foo/bar/` on the cursor line,
+`:%s/foo/bar/g` over the whole buffer (`g` is the flag for every match; without
+it, the first match per line is replaced), with vim's other ranges — `.`, `$`,
+`N`, `N,M`, `.,$`, `'<,'>` — and the `i` flag for a case-insensitive match.
+Pressing `:` in visual mode opens the command line with `'<,'>` already waiting
+for the pattern, so `:s/foo/bar/g` runs on the selection, exactly like vim. A
+backslash escapes the separator, and any separator works — `:s#foo#bar#`.
 
 ## The `:` popup
 

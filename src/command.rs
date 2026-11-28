@@ -53,6 +53,14 @@ pub enum Command {
     Grep(String),
     /// `:cd <dir>` / `:pwd`
     ChangeDir(Option<String>),
+    /// `:substitute` — replace text in a range.
+    Substitute {
+        range: SubstituteRange,
+        pattern: String,
+        replacement: String,
+        global: bool,
+        ignore_case: bool,
+    },
     /// `:format`
     Format,
     /// `:highlight clear` / clear the search match list.
@@ -65,6 +73,26 @@ pub enum Command {
     ReloadConfig,
     /// Nothing to do.
     Noop,
+}
+
+/// Which lines `:substitute` touches: vim's `[range]`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SubstituteRange {
+    /// The cursor line — vim's default.
+    CurrentLine,
+    /// The last line (`$`).
+    LastLine,
+    /// The whole buffer (`%`).
+    Buffer,
+    /// From the cursor line to the last line (`.,$`).
+    CurrentToLastLine,
+    /// One line (1-based).
+    Line(usize),
+    /// A line-to-line range, 1-based.  `Line(0)` as the second bound means
+    /// "the last line", so `:5,$s/…/` parses.
+    Lines(usize, usize),
+    /// The visual selection (`'<,'>`).
+    Visual,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -320,6 +348,13 @@ pub const COMMANDS: &[CommandSpec] = &[
         }],
     },
     CommandSpec {
+        name: "substitute",
+        abbreviation: "s",
+        help: "replace text in a range: :s/{pattern}/{replacement}/[flags]",
+        usage: ":[range]s/{pattern}/{replacement}/[flags]",
+        params: &[],
+    },
+    CommandSpec {
         name: "find",
         abbreviation: "f",
         help: "search file names",
@@ -454,6 +489,12 @@ pub fn parse(input: &str) -> Command {
     if let Ok(number) = input.parse::<usize>() {
         return Command::GotoLine(number);
     }
+    // `:[range]s/{pattern}/{replacement}/[flags]` has the pattern glued to the
+    // command word, so it does not fit the head/argument split of the lines
+    // above; it gets its own pass.
+    if let Some(command) = parse_substitute(input) {
+        return command;
+    }
     let (head_key, rest_raw) = split_first(input);
     // `:q!`, `:w!`, `:bd!`: the bang belongs to the command, not its argument.
     let bang = match head_key.strip_suffix('!') {
@@ -551,6 +592,10 @@ pub fn parse(input: &str) -> Command {
         Some("set") | Some("setlocal") => Command::Set {
             arguments: split_arguments(rest),
         },
+        Some("substitute") => Command::Message(
+            StatusLevel::Error,
+            "usage: :[range]s/pattern/replacement/[flags]".into(),
+        ),
         Some("map") | Some("noremap") => Command::ListMaps {
             modes: vec![mode_of(head).label().to_string()],
         },
@@ -651,6 +696,152 @@ fn parse_diagnostic(rest: &str) -> Command {
             format!("unknown :diagnostic verb \"{other}\" (list, next, prev)"),
         ),
     }
+}
+
+/// `:substitute` — `:[range]s/{pattern}/{replacement}/[flags]`.
+///
+/// The whole line is one argument — the pattern follows the command word
+/// directly — so it gets its own pass rather than the head/argument split of
+/// the ordinary commands.  The range is vim's: `%` buffer, `.` or no range for
+/// the cursor line, `$` last line, `N`, `N,M` and `'<,'>` (visual selection).
+/// `s`, the abbreviation, `substitute` and `sub` all work; `sub` is a prefix
+/// like any other.  Any separator may be used (`:s#foo#bar#`), and a backslash
+/// escapes the separator in pattern and replacement.
+fn parse_substitute(input: &str) -> Option<Command> {
+    let (range, body) = split_range(input)?;
+    let head_end = body.find(|c: char| !c.is_alphabetic())?;
+    let head = &body[..head_end];
+    if command_for(head) != Some("substitute") {
+        return None;
+    }
+    let rest = &body[head_end..];
+    let separator = rest.chars().next()?;
+    if separator.is_whitespace() {
+        return None;
+    }
+    let rest = &rest[separator.len_utf8()..];
+    let usage = Command::Message(
+        StatusLevel::Error,
+        "usage: :[range]s/pattern/replacement/[flags]".into(),
+    );
+    let Some((pattern, after)) = split_escaped(rest, separator) else {
+        return Some(usage);
+    };
+    let Some((replacement, flags)) = split_escaped(&after, separator) else {
+        return Some(usage);
+    };
+    let mut global = false;
+    let mut ignore_case = false;
+    for flag in flags.chars() {
+        match flag {
+            'g' => global = true,
+            'i' => ignore_case = true,
+            'c' => {
+                return Some(Command::Message(
+                    StatusLevel::Warn,
+                    ":s confirm is not supported (the flags supported are g and i)".into(),
+                ));
+            }
+            _ => {
+                return Some(Command::Message(
+                    StatusLevel::Error,
+                    format!("unknown :s flag '{flag}' (expected g or i)"),
+                ));
+            }
+        }
+    }
+    if pattern.is_empty() {
+        return Some(usage);
+    }
+    Some(Command::Substitute {
+        range,
+        pattern,
+        replacement,
+        global,
+        ignore_case,
+    })
+}
+
+/// Split off the vim range prefix of a `:substitute` line.  Returns the range
+/// and the remainder of the line starting at the command word.
+fn split_range(input: &str) -> Option<(SubstituteRange, &str)> {
+    // The visual selection covers whole lines in linewise mode and the selected
+    // text otherwise; the app resolves the span either way.
+    if let Some(rest) = input.strip_prefix("'<,'>") {
+        return Some((SubstituteRange::Visual, rest));
+    }
+    // `.,$` — from the cursor line to the last line; try before `.`, which
+    // would otherwise claim the prefix and leave `,$s/…/` as the body.
+    if let Some(rest) = input.strip_prefix(".,$") {
+        return Some((SubstituteRange::CurrentToLastLine, rest));
+    }
+    // `%` buffer, `.` cursor line, `$` last line — the prefix is one letter.
+    for (prefix, range) in [
+        ("%", SubstituteRange::Buffer),
+        (".", SubstituteRange::CurrentLine),
+        ("$", SubstituteRange::LastLine),
+    ] {
+        if let Some(rest) = input.strip_prefix(prefix) {
+            return Some((range, rest));
+        }
+    }
+    // `N`, `N,M` and `N,$` — 1-based line numbers, the second bound of `$` meaning
+    // the last line (encoded as `Lines(N, 0)`).
+    let digits_end = input.find(|c: char| !(c.is_ascii_digit() || c == ',' || c == '$'))?;
+    let numeric = &input[..digits_end];
+    if numeric.is_empty() {
+        // No range prefix: the body starts right away (`s/…/`).
+        return Some((SubstituteRange::CurrentLine, input));
+    }
+    if let Some(stripped) = numeric.strip_suffix('$') {
+        // `N,$`
+        let first = stripped.trim_end_matches(',');
+        if let Ok(first) = first.parse::<usize>() {
+            return Some((SubstituteRange::Lines(first, 0), &input[digits_end..]));
+        }
+        return None;
+    }
+    if let Some((a, b)) = numeric.split_once(',') {
+        let a = a.parse::<usize>().ok()?;
+        let b = b.parse::<usize>().ok()?;
+        return Some((SubstituteRange::Lines(a, b), &input[digits_end..]));
+    }
+    let line = numeric.parse::<usize>().ok()?;
+    Some((SubstituteRange::Line(line), &input[digits_end..]))
+}
+
+/// Split `text` at the first unescaped `separator`, honouring vim's rule that
+/// a backslash escapes the separator (a backslash before anything else is kept
+/// as a literal backslash).
+fn split_escaped(text: &str, separator: char) -> Option<(String, String)> {
+    let mut head = String::new();
+    let mut chars = text.chars();
+    let mut rest = None;
+    while let Some(c) = chars.next() {
+        if c == '\\' {
+            match chars.next() {
+                Some(next) if next == separator => {
+                    head.push(separator);
+                    continue;
+                }
+                Some(next) => {
+                    head.push('\\');
+                    head.push(next);
+                    continue;
+                }
+                None => {
+                    head.push('\\');
+                    continue;
+                }
+            }
+        }
+        if c == separator {
+            rest = Some(chars.collect::<String>());
+            break;
+        }
+        head.push(c);
+    }
+    rest.map(|rest| (head, rest))
 }
 
 /// Resolve an action name (`close-pane`, `recenter`, …) to its command.
@@ -1335,9 +1526,9 @@ mod tests {
 
     #[test]
     fn ambiguous_abbreviations_are_refused() {
-        // `s` could mean set, split, spell or status — do not guess.
+        // `bu` could mean buffers or buffer — do not guess.
         assert!(matches!(
-            parse("s"),
+            parse("bu"),
             Command::Message(StatusLevel::Error, _)
         ));
         // `sp` is unambiguous (`vsplit` abbreviates to `vs`), and with no
@@ -1351,6 +1542,176 @@ mod tests {
                 split: Some(SplitDirection::Row)
             }
         );
+    }
+
+    #[test]
+    fn substitute_parses_the_whole_command_line() {
+        // The current line is vim's default; the pattern is not an argument.
+        assert_eq!(
+            parse("s/foo/bar/"),
+            Command::Substitute {
+                range: SubstituteRange::CurrentLine,
+                pattern: "foo".into(),
+                replacement: "bar".into(),
+                global: false,
+                ignore_case: false,
+            }
+        );
+        assert_eq!(
+            parse("s/foo/bar/g"),
+            Command::Substitute {
+                range: SubstituteRange::CurrentLine,
+                pattern: "foo".into(),
+                replacement: "bar".into(),
+                global: true,
+                ignore_case: false,
+            }
+        );
+        // Vim's ranges all count 1-based lines.
+        assert_eq!(
+            parse("%s/foo/bar/g"),
+            Command::Substitute {
+                range: SubstituteRange::Buffer,
+                pattern: "foo".into(),
+                replacement: "bar".into(),
+                global: true,
+                ignore_case: false,
+            }
+        );
+        assert_eq!(
+            parse(".s/foo/bar/"),
+            Command::Substitute {
+                range: SubstituteRange::CurrentLine,
+                pattern: "foo".into(),
+                replacement: "bar".into(),
+                global: false,
+                ignore_case: false,
+            }
+        );
+        assert_eq!(
+            parse("$s/foo/bar/"),
+            Command::Substitute {
+                range: SubstituteRange::LastLine,
+                pattern: "foo".into(),
+                replacement: "bar".into(),
+                global: false,
+                ignore_case: false,
+            }
+        );
+        assert_eq!(
+            parse("10s/foo/bar/"),
+            Command::Substitute {
+                range: SubstituteRange::Line(10),
+                pattern: "foo".into(),
+                replacement: "bar".into(),
+                global: false,
+                ignore_case: false,
+            }
+        );
+        assert_eq!(
+            parse("2,5s/foo/bar/"),
+            Command::Substitute {
+                range: SubstituteRange::Lines(2, 5),
+                pattern: "foo".into(),
+                replacement: "bar".into(),
+                global: false,
+                ignore_case: false,
+            }
+        );
+        assert_eq!(
+            parse("1,$s/foo/bar/g"),
+            Command::Substitute {
+                range: SubstituteRange::Lines(1, 0),
+                pattern: "foo".into(),
+                replacement: "bar".into(),
+                global: true,
+                ignore_case: false,
+            }
+        );
+        assert_eq!(
+            parse(".,$s/foo/bar/"),
+            Command::Substitute {
+                range: SubstituteRange::CurrentToLastLine,
+                pattern: "foo".into(),
+                replacement: "bar".into(),
+                global: false,
+                ignore_case: false,
+            }
+        );
+        // The visual selection, as typed after pressing `:` in visual mode.
+        assert_eq!(
+            parse("'<,'>s/foo/bar/"),
+            Command::Substitute {
+                range: SubstituteRange::Visual,
+                pattern: "foo".into(),
+                replacement: "bar".into(),
+                global: false,
+                ignore_case: false,
+            }
+        );
+        // `sub` is an unambiguous prefix, and `i` is a flag like `g`.
+        assert_eq!(
+            parse("sub/foo/bar/gi"),
+            Command::Substitute {
+                range: SubstituteRange::CurrentLine,
+                pattern: "foo".into(),
+                replacement: "bar".into(),
+                global: true,
+                ignore_case: true,
+            }
+        );
+        // The separator is any character, and a backslash escapes it.
+        assert_eq!(
+            parse("s#foo#bar#"),
+            Command::Substitute {
+                range: SubstituteRange::CurrentLine,
+                pattern: "foo".into(),
+                replacement: "bar".into(),
+                global: false,
+                ignore_case: false,
+            }
+        );
+        assert_eq!(
+            parse("s/a\\/b/c\\/d/"),
+            Command::Substitute {
+                range: SubstituteRange::CurrentLine,
+                pattern: "a/b".into(),
+                replacement: "c/d".into(),
+                global: false,
+                ignore_case: false,
+            }
+        );
+    }
+
+    #[test]
+    fn substitute_reports_bad_lines_instead_of_guessing() {
+        // Bare `:s` and `:substitute` need a pattern to run.
+        assert!(matches!(
+            parse("s"),
+            Command::Message(StatusLevel::Error, _)
+        ));
+        assert!(matches!(
+            parse("substitute"),
+            Command::Message(StatusLevel::Error, _)
+        ));
+        // A line without a second separator has no replacement.
+        assert!(matches!(
+            parse("s/foo"),
+            Command::Message(StatusLevel::Error, _)
+        ));
+        assert!(matches!(
+            parse("s/foo/bar"),
+            Command::Message(StatusLevel::Error, _)
+        ));
+        // The pattern may not be empty, and unknown flags are refused.
+        assert!(matches!(
+            parse("s//bar/"),
+            Command::Message(StatusLevel::Error, _)
+        ));
+        assert!(matches!(
+            parse("s/foo/bar/x"),
+            Command::Message(StatusLevel::Error, _)
+        ));
     }
 
     #[test]
@@ -1641,8 +2002,9 @@ mod tests {
         assert_eq!(resolve("w"), Some("write"));
         assert_eq!(resolve("wri"), Some("write"));
         assert_eq!(resolve("q"), Some("quit"));
-        // `s` could mean set, split, or spell: guessing would surprise someone.
-        assert_eq!(resolve("s"), None);
+        // `s` means substitute; `bu` is still two commands, so it is refused.
+        assert_eq!(resolve("s"), Some("substitute"));
+        assert_eq!(resolve("bu"), None);
         assert_eq!(resolve("frobnicate"), None);
         assert_eq!(resolve(""), None);
     }
