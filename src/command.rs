@@ -1083,6 +1083,7 @@ pub const OPTION_KEYS: &[&str] = &[
     "spell.case-sensitive",
     "search.ignore-case",
     "search.smart-case",
+    "search.scroll-to-match",
     "search.ripgrep",
     "format.on-idle",
     "lsp.enable",
@@ -1207,6 +1208,7 @@ const BOOLEAN_OPTIONS: &[&str] = &[
     "search.ignore-case",
     "search.smart-case",
     "search.highlight",
+    "search.scroll-to-match",
     "search.hidden",
     "search.follow",
     "search.ignore",
@@ -1824,6 +1826,28 @@ mod tests {
                 key: "editor.expand-tab".into(),
                 value: "true".into()
             }
+        );
+    }
+
+    #[test]
+    fn scroll_to_match_is_settable_like_every_boolean() {
+        assert_eq!(
+            parse_set(&["scroll-to-match=false".into()], &editor())[0],
+            SetOutcome::Changed {
+                key: "search.scroll-to-match".into(),
+                value: "false".into(),
+            }
+        );
+        assert_eq!(
+            parse_set(&["noscroll-to-match".into()], &editor())[0],
+            SetOutcome::Changed {
+                key: "search.scroll-to-match".into(),
+                value: "false".into(),
+            }
+        );
+        assert_eq!(
+            parse_set(&["scroll-to-match?".into()], &editor())[0],
+            SetOutcome::Show("search.scroll-to-match=on".into())
         );
     }
 

@@ -91,6 +91,11 @@ down or replace, and a key with no line does nothing:
 | `:`, `<Count>:` | command popup |
 | `Esc` | cancel a pending key sequence, leave modes, close popups |
 
+While a search is typed, the buffer pans to the match nearest the cursor
+(`[search] scroll-to-match`, on by default) — a live preview of where the term
+will land, with the cursor itself staying put. `Enter` jumps to the next match
+as usual; `Esc` undoes the preview and returns the view to where it started.
+
 Insert mode keeps the readline habits that matter while typing code:
 `Ctrl-W` (delete word back), `Ctrl-U` (delete to the line start), `Ctrl-T`
 (indent line), `Shift-Tab` (unindent), `Ctrl-J` (newline) and `Ctrl-O` for a
@@ -289,6 +294,7 @@ min-width = 24
 ripgrep = "auto"             # "auto" | path | "off"
 prune = ["target", "node_modules", ".git"]
 smart-case = true
+scroll-to-match = true       # pan the buffer to the match nearest the cursor as you type
 
 [format]
 on-save = true                # format before writing

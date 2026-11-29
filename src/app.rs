@@ -260,6 +260,10 @@ pub struct App {
     pub search_history: Vec<String>,
     pub search_job: Option<SearchHandle>,
     pub search_root: PathBuf,
+    /// The focused pane's view, saved when a search prompt opens so that a
+    /// cancel can put it back — the live scroll pans the buffer under the
+    /// cursor, and undoing the search should undo that too.
+    search_view_backup: Option<(usize, usize)>,
     /// The git branch of the focused buffer's repository, from the last probe.
     git_branch: Option<String>,
     /// Which file the current branch was probed for and when: a new file or an
@@ -448,6 +452,7 @@ impl App {
             command_history: Vec::new(),
             search_history: Vec::new(),
             search_job: None,
+            search_view_backup: None,
             search_root,
             git_branch: None,
             git_probe: None,
@@ -1081,6 +1086,14 @@ impl App {
                 let mut prompt = Prompt::search(forward, initial);
                 let history = self.search_history.clone();
                 prompt = prompt.with_history(history);
+                if self.editor.config.search.scroll_to_match {
+                    self.search_view_backup = self
+                        .editor
+                        .layout
+                        .focused()
+                        .and_then(|id| self.editor.layout.pane(id))
+                        .map(|pane| (pane.view.scroll_line, pane.view.scroll_col));
+                }
                 self.prompt = Some((PromptKind::Search { forward }, prompt));
             }
             PromptSpec::Path { initial } => {
@@ -1399,6 +1412,14 @@ impl App {
                 PromptKind::Search { .. } => {
                     // `/` cancelled: vim keeps the previous term but drops the highlight.
                     self.editor.refresh_search_matches();
+                    // Undo the live preview: the view goes back to where the
+                    // search started.
+                    if let Some((scroll_line, scroll_col)) = self.search_view_backup.take() {
+                        if let Some(pane) = self.editor.layout.focused_pane_mut() {
+                            pane.view.scroll_line = scroll_line;
+                            pane.view.scroll_col = scroll_col;
+                        }
+                    }
                 }
                 _ => {}
             }
@@ -1417,6 +1438,10 @@ impl App {
             PromptKind::Search { .. } => {
                 self.editor.set_search(&text);
                 self.editor.refresh_search_matches();
+                // Live preview: pan the buffer to the match nearest the
+                // cursor while the term is being typed.  The cursor itself is
+                // untouched — it jumps on Enter, vim-style.
+                self.editor.scroll_view_to_nearest_match(self.last_frame);
             }
             PromptKind::Grep => self.start_search(SearchKind::Contents, text),
             PromptKind::FindFiles => {

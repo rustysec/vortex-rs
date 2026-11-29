@@ -125,6 +125,8 @@ ignore-case = false           # vim's ignorecase; searches are case sensitive by
 smart-case = true             # uppercase in a pattern makes it case sensitive again
 max-results = 5000
 highlight = true              # highlight search matches in the text
+scroll-to-match = true        # while a search is typed, pan the buffer to the match
+                              # nearest the cursor (the cursor itself stays put)
 
 # ---------------------------------------------------------------------------
 # automatic formatting

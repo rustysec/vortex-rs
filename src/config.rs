@@ -477,6 +477,10 @@ pub struct SearchConfig {
     pub max_results: usize,
     /// Highlight matches of the active search.
     pub highlight: bool,
+    /// Scroll the buffer, while a search is being typed, so the match nearest
+    /// the cursor is on screen.  The cursor does not move; this is a preview
+    /// of where the term will land.
+    pub scroll_to_match: bool,
 }
 
 impl Default for SearchConfig {
@@ -496,6 +500,7 @@ impl Default for SearchConfig {
             smart_case: true,
             max_results: 5_000,
             highlight: true,
+            scroll_to_match: true,
         }
     }
 }
@@ -1049,6 +1054,7 @@ impl Config {
             "search.smart-case" => self.search.smart_case = boolean(key, value)?,
             "search.max-results" => self.search.max_results = number(key, value)?,
             "search.highlight" => self.search.highlight = boolean(key, value)?,
+            "search.scroll-to-match" => self.search.scroll_to_match = boolean(key, value)?,
             "search.prune" => {
                 self.search.prune = text(key, value)?
                     .split(',')
@@ -1145,6 +1151,7 @@ impl Config {
             "search.smart-case" => on_off(self.search.smart_case),
             "search.max-results" => self.search.max_results.to_string(),
             "search.highlight" => on_off(self.search.highlight),
+            "search.scroll-to-match" => on_off(self.search.scroll_to_match),
             "format.on-idle" => duration_text(self.format.on_idle),
             "status.message-timeout" => duration_text(self.status.message_timeout),
             "format.on-save" => on_off(self.format.on_save),
@@ -1484,6 +1491,21 @@ mod tests {
         assert!(config.editor.expand_tab);
         config.set_value("editor.expand-tab", "0").expect("sets");
         assert!(!config.editor.expand_tab);
+
+        // The search live-scroll toggle round-trips like any other boolean.
+        assert!(config.search.scroll_to_match, "enabled by default");
+        config
+            .set_value("search.scroll-to-match", "off")
+            .expect("sets");
+        assert!(!config.search.scroll_to_match);
+        assert_eq!(
+            config.value_of("search.scroll-to-match").as_deref(),
+            Some("off")
+        );
+        config
+            .set_value("search.scroll-to-match", "on")
+            .expect("sets");
+        assert!(config.search.scroll_to_match);
 
         assert!(
             config

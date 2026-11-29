@@ -2698,6 +2698,49 @@ impl Editor {
         self.search_matches = matches;
     }
 
+    /// Scroll the focused pane so the match nearest the cursor is on screen.
+    ///
+    /// Runs on every keystroke of a search, as a live preview of where the
+    /// term will land: the cursor stays exactly where it is, and the view
+    /// just pans under it.  The match is the nearest one in either direction
+    /// (ties go to the earlier match in the buffer); the pane scrolls the
+    /// minimum needed to bring it in.  Disabled and content-less searches
+    /// leave the view alone.
+    pub fn scroll_view_to_nearest_match(&mut self, area: Rect) {
+        if !self.config.search.scroll_to_match {
+            return;
+        }
+        let Some(query) = self.search.clone() else {
+            return;
+        };
+        if query.pattern.is_empty() {
+            return;
+        }
+        let Some(buffer) = self.current_buffer() else {
+            return;
+        };
+        let cursor_line = buffer.line_of(self.cursor());
+        let matches = motions::search_matches(buffer, &query, self.config.search.max_results);
+        let mut best: Option<usize> = None;
+        let mut best_distance = usize::MAX;
+        for span in matches {
+            let line = buffer.line_of(span.start);
+            let distance = line.abs_diff(cursor_line);
+            if distance < best_distance {
+                best_distance = distance;
+                best = Some(line);
+            }
+        }
+        let Some(line) = best else {
+            return;
+        };
+        if let Some(next) = self.target_scroll_line(line, area) {
+            if let Some(pane) = self.layout.focused_pane_mut() {
+                pane.view.scroll_line = next;
+            }
+        }
+    }
+
     /// Jump to the next match of the current term.
     pub fn search_next(&mut self, backward: bool, count: usize) -> Vec<Intent> {
         let Some(query) = self.search.clone() else {
@@ -2815,23 +2858,19 @@ impl Editor {
 
     // ------------------------------------------------------------- viewport
 
-    /// Keep the cursor inside the focused pane, scrolling when needed —
-    /// vertically always, and horizontally too while `[editor] wrap` is off
-    /// (with wrapping on there are no hidden columns to chase).
-    pub fn ensure_visible(&mut self, area: Rect) {
+    /// The scroll offset that keeps `line` inside the focused pane with
+    /// `scroll-margin` rows of context, clamped to the buffer.
+    ///
+    /// The viewport is never scrolled so the last line is out of view: a pane
+    /// that shrank (a new split, a smaller terminal) cannot be scrolled past
+    /// its final row.
+    fn target_scroll_line(&self, line: usize, area: Rect) -> Option<usize> {
         let height = self.text_height(area);
         let margin = (self.config.editor.scroll_margin as usize).min(height / 2);
-        let Some(focused) = self.layout.focused() else {
-            return;
-        };
-        let plan = self
-            .current_buffer()
-            .map(|buffer| (buffer.line_of(self.cursor()), 0usize));
-        let Some((line, _)) = plan else { return };
         let scroll = self
             .layout
-            .pane(focused)
-            .map(|pane| pane.view.scroll_line)
+            .focused()
+            .and_then(|focused| self.layout.pane(focused).map(|pane| pane.view.scroll_line))
             .unwrap_or(0);
         let mut next = scroll;
         if line < scroll + margin {
@@ -2839,16 +2878,29 @@ impl Editor {
         } else if line + margin + 1 > scroll + height {
             next = line + margin + 1 - height;
         }
-        // Keep the viewport inside the buffer for *this* pane's height, so a
-        // pane that shrank (a new split, a smaller terminal) cannot be scrolled
-        // past its last line.
         let lines = self
             .current_buffer()
             .map(|buffer| buffer.display_line_count())
             .unwrap_or(1);
         next = next.min(lines.saturating_sub(height));
-        if let Some(pane) = self.layout.pane_mut(focused) {
-            pane.view.scroll_line = next;
+        Some(next)
+    }
+
+    /// Keep the cursor inside the focused pane, scrolling when needed —
+    /// vertically always, and horizontally too while `[editor] wrap` is off
+    /// (with wrapping on there are no hidden columns to chase).
+    pub fn ensure_visible(&mut self, area: Rect) {
+        let Some(focused) = self.layout.focused() else {
+            return;
+        };
+        let line = self
+            .current_buffer()
+            .map(|buffer| buffer.line_of(self.cursor()));
+        let Some(line) = line else { return };
+        if let Some(next) = self.target_scroll_line(line, area) {
+            if let Some(pane) = self.layout.pane_mut(focused) {
+                pane.view.scroll_line = next;
+            }
         }
 
         // The same bargain sideways: an unwrapped line longer than the pane is
@@ -4388,6 +4440,143 @@ mod tests {
             })
             .expect("a backward search prompt");
         assert!(initial.is_empty(), "prompt pre-filled with {initial:?}");
+    }
+
+    /// A buffer with `needle` on the given lines and padding text elsewhere.
+    fn needle_buffer(lines: usize, needles: &[usize]) -> String {
+        let mut text = String::new();
+        for i in 0..lines {
+            if needles.contains(&i) {
+                text.push_str("needle\n");
+            } else {
+                text.push_str("xxxxxxxxxx\n");
+            }
+        }
+        text
+    }
+
+    fn scroll_line(fixture: &Fixture) -> usize {
+        fixture
+            .editor
+            .layout
+            .focused_pane()
+            .expect("a pane")
+            .view
+            .scroll_line
+    }
+
+    fn set_pane_scroll(fixture: &mut Fixture, line: usize) {
+        fixture
+            .editor
+            .layout
+            .focused_pane_mut()
+            .expect("a pane")
+            .view
+            .scroll_line = line;
+    }
+
+    #[test]
+    fn the_view_pans_down_to_the_match_nearest_the_cursor() {
+        // The caret sits near the top; the only match is far below the pane.
+        let mut fixture = Fixture::new(&needle_buffer(100, &[90]));
+        let caret = fixture
+            .editor
+            .current_buffer()
+            .expect("a buffer")
+            .line_start(3);
+        fixture.editor.set_cursor(caret);
+        fixture.editor.set_search("needle");
+
+        fixture.editor.scroll_view_to_nearest_match(fixture.area);
+
+        let scroll = scroll_line(&fixture);
+        assert!(scroll > 0, "the view should pan to the match");
+        assert!(
+            scroll <= 90 && 90 < scroll + 22,
+            "match must be visible: scroll {scroll}"
+        );
+        assert_eq!(fixture.cursor(), caret, "the cursor stays put");
+    }
+
+    #[test]
+    fn the_nearest_match_wins_even_when_it_is_behind_the_cursor() {
+        // Matches on lines 40 and 75; the caret is on line 50, so line 40 is
+        // closer even though it is behind the cursor.  The view must pan up
+        // to it rather than to the later match.
+        let mut fixture = Fixture::new(&needle_buffer(100, &[40, 75]));
+        let caret = fixture
+            .editor
+            .current_buffer()
+            .expect("a buffer")
+            .line_start(50);
+        fixture.editor.set_cursor(caret);
+        set_pane_scroll(&mut fixture, 60);
+        fixture.editor.set_search("needle");
+
+        fixture.editor.scroll_view_to_nearest_match(fixture.area);
+
+        let scroll = scroll_line(&fixture);
+        assert!(
+            scroll < 60,
+            "the view should pan up toward the closer match"
+        );
+        assert!(
+            scroll <= 40 && 40 < scroll + 22,
+            "nearer match must be visible: scroll {scroll}"
+        );
+        assert_eq!(fixture.cursor(), caret, "the cursor stays put");
+    }
+
+    #[test]
+    fn the_view_stays_put_when_the_match_is_already_on_screen() {
+        let mut fixture = Fixture::new(&needle_buffer(100, &[10]));
+        let caret = fixture
+            .editor
+            .current_buffer()
+            .expect("a buffer")
+            .line_start(5);
+        fixture.editor.set_cursor(caret);
+        fixture.editor.set_search("needle");
+
+        fixture.editor.scroll_view_to_nearest_match(fixture.area);
+
+        assert_eq!(scroll_line(&fixture), 0, "no reason to move the view");
+    }
+
+    #[test]
+    fn the_view_stays_put_when_the_feature_is_off_or_nothing_matches() {
+        let text = needle_buffer(100, &[90]);
+        let mut config = starter();
+        config.search.scroll_to_match = false;
+        let mut off_fixture = Fixture::with_config(&text, config);
+        let caret = off_fixture
+            .editor
+            .current_buffer()
+            .expect("a buffer")
+            .line_start(3);
+        off_fixture.editor.set_cursor(caret);
+        off_fixture.editor.set_search("needle");
+        off_fixture
+            .editor
+            .scroll_view_to_nearest_match(off_fixture.area);
+        assert_eq!(scroll_line(&off_fixture), 0, "disabled: the view stays");
+
+        let mut fixture = Fixture::new(&text);
+        let caret = fixture
+            .editor
+            .current_buffer()
+            .expect("a buffer")
+            .line_start(3);
+        fixture.editor.set_cursor(caret);
+        fixture.editor.set_search("zzz-not-here");
+        fixture.editor.scroll_view_to_nearest_match(fixture.area);
+        assert_eq!(scroll_line(&fixture), 0, "no matches: the view stays");
+
+        let mut fixture = Fixture::new(&text);
+        fixture.editor.set_cursor(caret);
+        fixture.editor.set_search("");
+        fixture.editor.scroll_view_to_nearest_match(fixture.area);
+        assert_eq!(scroll_line(&fixture), 0, "empty term: the view stays");
     }
 
     #[test]

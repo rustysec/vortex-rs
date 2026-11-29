@@ -143,6 +143,21 @@ def main():
     check("G stops on the last line, not after it", line == 60, body)
     app.keys(b":only\r", 0.5)
 
+    # Live search scroll: typing a term pans the buffer to the match nearest
+    # the caret (the caret itself stays put); Esc undoes the preview.
+    app.keys(b"gg", 0.3)
+    app.keys(b"/", 0.3)
+    app.keys(b"line 55", 0.4)
+    body = app.repaint().dump()
+    check(
+        "typing a search pans the view to the match",
+        "line 55" in body and "line 1" not in body,
+        body,
+    )
+    app.keys(b"\x1b", 0.3)
+    body = app.repaint().dump()
+    check("Esc cancels the search and restores the view", "line 1" in body, body)
+
     # Paragraph motions: `}` always finds the *next* empty line, even from one,
     # and `{` mirrors it.
     para_file = os.path.join(project, "para.md")
