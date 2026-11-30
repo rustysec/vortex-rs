@@ -305,6 +305,9 @@ pub struct EditorConfig {
     /// bullets and table borders, style headings.  Changes only how a buffer is
     /// drawn — writing still writes plain markdown.
     pub markdown_render: bool,
+    /// While a `:substitute` line is being typed, the buffer shows the
+    /// replacements as they are typed.
+    pub live_substitute: bool,
     /// Per-language indentation overrides, keyed by language id:
     /// `[editor.indent.go] tab-width = 4`, `expand-tab = false`.
     #[serde(default)]
@@ -344,6 +347,7 @@ impl Default for EditorConfig {
             inline_diagnostics: false,
             diagnostic_float: true,
             markdown_render: true,
+            live_substitute: true,
             indent: BTreeMap::new(),
         }
     }
@@ -975,6 +979,7 @@ impl Config {
             "editor.large-file-threshold" => self.editor.large_file_threshold = number(key, value)?,
             "editor.diagnostic-signs" => self.editor.diagnostic_signs = boolean(key, value)?,
             "editor.changed-signs" => self.editor.changed_signs = boolean(key, value)?,
+            "editor.live-substitute" => self.editor.live_substitute = boolean(key, value)?,
             "editor.inline-diagnostics" => self.editor.inline_diagnostics = boolean(key, value)?,
             "editor.diagnostic-float" => self.editor.diagnostic_float = boolean(key, value)?,
             "editor.markdown-render" => self.editor.markdown_render = boolean(key, value)?,
@@ -1124,6 +1129,7 @@ impl Config {
             "editor.undo-limit" => self.editor.undo_limit.to_string(),
             "editor.diagnostic-signs" => on_off(self.editor.diagnostic_signs),
             "editor.changed-signs" => on_off(self.editor.changed_signs),
+            "editor.live-substitute" => on_off(self.editor.live_substitute),
             "editor.inline-diagnostics" => on_off(self.editor.inline_diagnostics),
             "editor.diagnostic-float" => on_off(self.editor.diagnostic_float),
             "editor.markdown-render" => on_off(self.editor.markdown_render),
@@ -1491,6 +1497,21 @@ mod tests {
         assert!(config.editor.expand_tab);
         config.set_value("editor.expand-tab", "0").expect("sets");
         assert!(!config.editor.expand_tab);
+
+        // The live-substitute toggle round-trips like any other boolean.
+        assert!(config.editor.live_substitute, "enabled by default");
+        config
+            .set_value("editor.live-substitute", "off")
+            .expect("sets");
+        assert!(!config.editor.live_substitute);
+        assert_eq!(
+            config.value_of("editor.live-substitute").as_deref(),
+            Some("off")
+        );
+        config
+            .set_value("editor.live-substitute", "on")
+            .expect("sets");
+        assert!(config.editor.live_substitute);
 
         // The search live-scroll toggle round-trips like any other boolean.
         assert!(config.search.scroll_to_match, "enabled by default");

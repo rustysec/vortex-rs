@@ -1067,6 +1067,7 @@ pub const OPTION_KEYS: &[&str] = &[
     "editor.tab-width",
     "editor.expand-tab",
     "editor.auto-indent",
+    "editor.live-substitute",
     "editor.line-number",
     "editor.cursorline",
     "editor.wrap",
@@ -1197,6 +1198,7 @@ const BOOLEAN_OPTIONS: &[&str] = &[
     "editor.expand-tab",
     "editor.auto-indent",
     "editor.auto-match-pairs",
+    "editor.live-substitute",
     "editor.cursorline",
     "editor.mouse",
     "editor.wrap",
@@ -1826,6 +1828,28 @@ mod tests {
                 key: "editor.expand-tab".into(),
                 value: "true".into()
             }
+        );
+    }
+
+    #[test]
+    fn live_substitute_is_settable_like_every_boolean() {
+        assert_eq!(
+            parse_set(&["live-substitute=false".into()], &editor())[0],
+            SetOutcome::Changed {
+                key: "editor.live-substitute".into(),
+                value: "false".into(),
+            }
+        );
+        assert_eq!(
+            parse_set(&["nolive-substitute".into()], &editor())[0],
+            SetOutcome::Changed {
+                key: "editor.live-substitute".into(),
+                value: "false".into(),
+            }
+        );
+        assert_eq!(
+            parse_set(&["live-substitute?".into()], &editor())[0],
+            SetOutcome::Show("editor.live-substitute=on".into())
         );
     }
 

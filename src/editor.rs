@@ -79,6 +79,21 @@ pub enum StatusLevel {
     Error,
 }
 
+/// The buffer state a live `:substitute` preview holds so it can be rolled
+/// back exactly.
+struct LiveSubstitute {
+    /// Buffer the preview sprang from.
+    id: BufferId,
+    /// The buffer's text at the start of the preview.
+    text: String,
+    /// The focused pane's selection at the start of the preview.
+    selection: Selection,
+    /// The buffer's version at the start of the preview — bumped by every
+    /// edit through the ordinary path, so a background edit that lands
+    /// mid-preview moves this check and ends the preview.
+    version: u64,
+}
+
 /// What a prompt should collect.
 #[derive(Debug, Clone, PartialEq)]
 pub enum PromptSpec {
@@ -341,6 +356,14 @@ pub struct Editor {
     pub search: Option<SearchQuery>,
     /// Byte spans of the current search term, for highlighting.
     pub search_matches: Vec<Span>,
+    /// The live `:substitute` preview, if one is being typed.  Holds the whole
+    /// buffer text and selection from the start of the preview, so both can be
+    /// restored byte-for-byte when the prompt closes.
+    live_substitute: Option<LiveSubstitute>,
+    /// Byte spans of the regions the live substitute preview would replace, in
+    /// the previewed text.  Shown in a highlight so the user can see what the
+    /// substitution will do before it lands.
+    pub substitute_preview_spans: Vec<Span>,
     pub jumplist: JumpList,
     pub last_find: Option<(FindDir, char)>,
     pub repeatable: Option<Repeatable>,
@@ -389,6 +412,8 @@ impl Editor {
             registers: Registers::new(),
             search: None,
             search_matches: Vec::new(),
+            live_substitute: None,
+            substitute_preview_spans: Vec::new(),
             jumplist: JumpList::default(),
             last_find: None,
             repeatable: None,
@@ -3398,6 +3423,177 @@ impl Editor {
         edits.len()
     }
 
+    /// Show the replacements a typing `:substitute` would make: the buffer is
+    /// swapped to the would-be text, unrecorded, so Enter can still run the
+    /// ordinary command from the original.  Called on every keystroke of the
+    /// command line.  Anything that is not a substitute — or a substitute the
+    /// buffer cannot attempt — ends the preview silently.
+    ///
+    /// The caret stays put: the preview only moves where the text sits, like
+    /// the live search preview it borrows from.  The replaced regions are
+    /// recorded as [`Self::substitute_preview_spans`] so the renderer can
+    /// mark them — a visual hint of what the substitution would do.
+    pub fn update_substitute_preview(&mut self, line: &str) {
+        if !self.config.editor.live_substitute {
+            self.clear_substitute_preview();
+            return;
+        }
+        let line = line.trim().trim_start_matches(':').trim_start();
+        let parsed = crate::command::parse(line);
+        let crate::command::Command::Substitute {
+            range,
+            pattern,
+            replacement,
+            global,
+            ignore_case,
+        } = parsed
+        else {
+            self.clear_substitute_preview();
+            return;
+        };
+        let Some(id) = self.current_buffer_id() else {
+            self.clear_substitute_preview();
+            return;
+        };
+        // Snapshot the buffer at the start of the preview — this call is the
+        // first keystroke — and restore it at every keystroke, so the preview
+        // is always recomputed from the original text.
+        if self.live_substitute.is_none() {
+            let text = self
+                .current_buffer()
+                .map(|buffer| buffer.text())
+                .unwrap_or_default();
+            let selection = self.selection();
+            let version = self.buffer(id).map(|buffer| buffer.version).unwrap_or(0);
+            self.live_substitute = Some(LiveSubstitute {
+                id,
+                text,
+                selection,
+                version,
+            });
+        }
+        if self
+            .live_substitute
+            .as_ref()
+            .is_none_or(|backup| backup.id != id)
+        {
+            self.clear_substitute_preview();
+            return;
+        }
+        // A background edit landing mid-preview (a reply from the server, say)
+        // puts the buffer in a state the snapshot cannot undo.  Drop the
+        // preview without touching it: the ordinary command runs over whatever
+        // is actually there.
+        let backup_version = self.live_substitute.as_ref().map(|b| b.version);
+        if self.buffer(id).map(|buffer| buffer.version) != backup_version {
+            self.discard_substitute_preview();
+            return;
+        }
+        let backup = self.live_substitute.as_ref().expect("set above");
+        let original = backup.text.clone();
+        let selection = backup.selection.clone();
+        if let Some(buffer) = self.buffer_mut(id) {
+            buffer.replace_text_unrecorded(&original);
+        }
+        if let Some(pane) = self.layout.focused_pane_mut() {
+            pane.selection = selection.clone();
+        }
+        // Compute the changes vim would apply for exactly this line.
+        let spans = if matches!(range, crate::command::SubstituteRange::Visual) {
+            let region = self.selection_region();
+            region
+                .spans
+                .iter()
+                .copied()
+                .filter(|span| !span.is_empty())
+                .collect::<Vec<_>>()
+        } else {
+            let Some(buffer) = self.buffer(id) else {
+                self.clear_substitute_preview();
+                return;
+            };
+            match substitute_range_spans(buffer, range, self.cursor()) {
+                Ok(spans) => spans,
+                Err(_) => {
+                    self.clear_substitute_preview();
+                    return;
+                }
+            }
+        };
+        let mut changes = Vec::new();
+        {
+            let Some(buffer) = self.buffer(id) else {
+                self.clear_substitute_preview();
+                return;
+            };
+            for span in &spans {
+                changes.extend(substitute_changes(
+                    buffer,
+                    *span,
+                    &pattern,
+                    &replacement,
+                    global,
+                    ignore_case,
+                ));
+            }
+        }
+        changes.sort_by_key(|change| change.range.start);
+        // Build the preview text: the original, with the matches replaced.
+        // The replaced regions are recorded too, so the renderer can mark
+        // what the substitution will do.
+        let mut preview = String::with_capacity(original.len());
+        let mut preview_spans: Vec<Span> = Vec::with_capacity(changes.len());
+        let mut cursor = 0;
+        for change in &changes {
+            let start = change.range.start.max(cursor);
+            preview.push_str(&original[cursor..start]);
+            let replaced_start = preview.len();
+            preview.push_str(&change.text);
+            preview_spans.push(Span::new(replaced_start, preview.len()));
+            cursor = change.range.end;
+        }
+        preview.push_str(&original[cursor..]);
+        if let Some(buffer) = self.buffer_mut(id) {
+            buffer.replace_text_unrecorded(&preview);
+        }
+        self.substitute_preview_spans = preview_spans;
+        // The text the pane shows moved; the selection may no longer land
+        // where it did.  Nothing else in the preview is meant to change the
+        // caret.
+        let clamped = clamped_to_buffer(self.buffer(id), self.selection());
+        if let Some(pane) = self.layout.focused_pane_mut() {
+            pane.selection = clamped;
+        }
+    }
+
+    /// Put the buffer back where the preview started.  Called when the prompt
+    /// closes — either by Enter (so the ordinary command can run over the
+    /// original text) or by Esc (leaving nothing behind).
+    pub fn clear_substitute_preview(&mut self) {
+        let Some(backup) = self.live_substitute.take() else {
+            self.substitute_preview_spans.clear();
+            return;
+        };
+        if self.current_buffer_id() == Some(backup.id) {
+            if let Some(buffer) = self.buffer_mut(backup.id) {
+                buffer.replace_text_unrecorded(&backup.text);
+            }
+            if let Some(pane) = self.layout.focused_pane_mut() {
+                pane.selection = backup.selection;
+            }
+        }
+        self.substitute_preview_spans.clear();
+    }
+
+    /// Drop the preview without touching the buffer — for a background edit
+    /// that landed mid-preview and moved the text beyond what the snapshot
+    /// can restore.  Nothing is recorded or restored; the ordinary command,
+    /// when Enter finally runs it, works on whatever the buffer holds.
+    fn discard_substitute_preview(&mut self) {
+        self.live_substitute = None;
+        self.substitute_preview_spans.clear();
+    }
+
     /// Replace a span with `text` (the spelling picker).
     pub fn replace_span(&mut self, span: Span, text: &str) -> Vec<Intent> {
         let landing = span.start + text.len();
@@ -4577,6 +4773,163 @@ mod tests {
         fixture.editor.set_search("");
         fixture.editor.scroll_view_to_nearest_match(fixture.area);
         assert_eq!(scroll_line(&fixture), 0, "empty term: the view stays");
+    }
+
+    #[test]
+    fn typing_a_visual_substitute_previews_only_the_selection() {
+        // The visual range comes from the selection, not the caret: the
+        // preview must not touch lines outside it.
+        let mut fixture = Fixture::new("foo bar foo\nbaz qux\n");
+        let mut selection = Selection::point(0);
+        selection.set_primary_span(Span::new(0, 3), Dir::Forward);
+        fixture.editor.set_selection(selection);
+        fixture.editor.mode = Mode::Visual(VisualKind::Char);
+
+        fixture
+            .editor
+            .update_substitute_preview("'<,'>s/foo/quux/g");
+
+        assert_eq!(fixture.text(), "quux bar foo\nbaz qux\n");
+        assert_eq!(fixture.editor.mode, Mode::Visual(VisualKind::Char));
+    }
+
+    #[test]
+    fn typing_a_substitute_shows_the_replacements_in_the_buffer() {
+        let mut fixture = Fixture::new("foo bar\nbaz foo\n");
+        fixture.editor.set_cursor(0);
+        let undo_before = fixture.editor.current_buffer().unwrap().undo_depth();
+
+        fixture.editor.update_substitute_preview("%s/foo/baz/g");
+
+        assert_eq!(fixture.text(), "baz bar\nbaz baz\n");
+        // The caret is put where it was, and nothing was recorded — a
+        // preview is not an edit.
+        assert_eq!(fixture.cursor(), 0);
+        assert_eq!(
+            fixture.editor.current_buffer().unwrap().undo_depth(),
+            undo_before
+        );
+    }
+
+    #[test]
+    fn cancelling_a_typed_substitute_restores_the_original_text_and_caret() {
+        let mut fixture = Fixture::new("foo bar\nbaz foo\n");
+        fixture.editor.set_cursor(0);
+
+        fixture.editor.update_substitute_preview("%s/foo/baz/g");
+        assert_eq!(fixture.text(), "baz bar\nbaz baz\n");
+
+        fixture.editor.clear_substitute_preview();
+
+        assert_eq!(fixture.text(), "foo bar\nbaz foo\n");
+        assert_eq!(fixture.cursor(), 0);
+    }
+
+    #[test]
+    fn an_unparseable_line_leaves_the_buffer_alone() {
+        let mut fixture = Fixture::new("foo bar\nbaz foo\n");
+        fixture.editor.set_cursor(0);
+
+        fixture.editor.update_substitute_preview("s/");
+
+        assert_eq!(fixture.text(), "foo bar\nbaz foo\n");
+    }
+
+    #[test]
+    fn a_substitute_preview_is_recomputed_from_the_original_text() {
+        // The preview never accumulates: each keystroke starts from the
+        // snapshot, so backspacing out of a pattern shows the original again.
+        let mut fixture = Fixture::new("foo bar\nbaz foo\n");
+        fixture.editor.set_cursor(0);
+
+        fixture.editor.update_substitute_preview("%s/foo/baz/g");
+        assert_eq!(fixture.text(), "baz bar\nbaz baz\n");
+        fixture.editor.update_substitute_preview("%s/foo/b/g");
+        assert_eq!(fixture.text(), "b bar\nbaz b\n");
+    }
+
+    #[test]
+    fn a_substitute_preview_honours_the_range_in_the_line() {
+        // Vim's default range is the cursor line, so only that line changes.
+        let mut fixture = Fixture::new("foo bar\nbaz foo\n");
+        fixture
+            .editor
+            .set_cursor(fixture.editor.current_buffer().unwrap().line_start(1));
+
+        fixture.editor.update_substitute_preview("s/foo/baz/g");
+
+        assert_eq!(fixture.text(), "foo bar\nbaz baz\n");
+    }
+
+    #[test]
+    fn the_preview_records_the_spans_to_highlight() {
+        let mut fixture = Fixture::new("foo bar\nbaz foo\n");
+        fixture.editor.set_cursor(0);
+
+        fixture.editor.update_substitute_preview("%s/foo/baz/g");
+        assert_eq!(
+            fixture.editor.substitute_preview_spans,
+            vec![Span::new(0, 3), Span::new(12, 15)]
+        );
+
+        // A longer replacement moves the second span, and the recorded spans
+        // are rebuilt to match the previewed text.
+        fixture.editor.update_substitute_preview("%s/foo/quux/g");
+        assert_eq!(
+            fixture.editor.substitute_preview_spans,
+            vec![Span::new(0, 4), Span::new(13, 17)]
+        );
+
+        fixture.editor.clear_substitute_preview();
+        assert!(fixture.editor.substitute_preview_spans.is_empty());
+    }
+
+    #[test]
+    fn an_external_edit_mid_preview_ends_it_without_reverting_the_buffer() {
+        let mut fixture = Fixture::new("foo bar\n");
+        fixture.editor.set_cursor(0);
+        fixture.editor.update_substitute_preview("%s/foo/baz/g");
+        assert_eq!(fixture.text(), "baz bar\n");
+
+        // A background edit lands while the prompt is open and bumps the
+        // buffer's version out from under the preview.  The preview must drop
+        // without reverting: the edit the user made earlier must not be
+        // erased.
+        fixture.editor.apply(
+            vec![Change::replace(Span::new(0, 3), "EXT")],
+            ChangeGroup::Operator,
+        );
+
+        fixture.editor.update_substitute_preview("%s/foo/baz/g");
+        assert_eq!(fixture.text(), "EXT bar\n");
+        assert!(fixture.editor.substitute_preview_spans.is_empty());
+    }
+
+    #[test]
+    fn the_visual_preview_records_only_the_selection_spans() {
+        let mut fixture = Fixture::new("foo bar foo\nbaz qux\n");
+        let mut selection = Selection::point(0);
+        selection.set_primary_span(Span::new(0, 3), Dir::Forward);
+        fixture.editor.set_selection(selection);
+        fixture.editor.mode = Mode::Visual(VisualKind::Char);
+
+        fixture
+            .editor
+            .update_substitute_preview("'<,'>s/foo/quux/g");
+
+        assert_eq!(
+            fixture.editor.substitute_preview_spans,
+            vec![Span::new(0, 4)]
+        );
+    }
+
+    #[test]
+    fn the_substitute_preview_respects_the_feature_setting() {
+        let mut config = starter();
+        config.editor.live_substitute = false;
+        let mut fixture = Fixture::with_config("foo bar\n", config);
+        fixture.editor.update_substitute_preview("%s/foo/baz/g");
+        assert_eq!(fixture.text(), "foo bar\n");
     }
 
     #[test]

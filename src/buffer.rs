@@ -401,6 +401,15 @@ impl Buffer {
         slice_bytes(&self.rope, span.into().clamp(self.len_bytes()))
     }
 
+    /// Replace the rope with `text`, recording nothing: no undo step, no
+    /// changed-line marks, no diagnostics remap, no pending incremental-sync
+    /// changes.  Every other field stays as it was — a live `:substitute`
+    /// preview is a temporary text swap, restored byte-for-byte by the same
+    /// call before the real command runs.
+    pub fn replace_text_unrecorded(&mut self, text: &str) {
+        self.rope = Rope::from(text);
+    }
+
     // ---------------------------------------------------------------- edits
 
     /// Apply changes, record undo information and map the selection through them.

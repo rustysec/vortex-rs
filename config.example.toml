@@ -21,6 +21,10 @@ sidescroll-margin = 4         # columns kept visible left/right of the cursor
 mouse = true                  # click to focus a pane, drag to select
 auto-indent = true            # repeat the indentation of the current line on enter
 auto-match-pairs = true       # type `(` and `()` appears with the cursor inside
+live-substitute = true        # while a `:substitute` is typed, the buffer shows
+                              # the replacements as you type and the regions
+                              # that will change wear the search-match style
+                              # (Esc restores the buffer, Enter applies it)
 wrap = false                  # soft wrap long lines
 clipboard = true              # copy yanks to the terminal clipboard (OSC-52)
 undo-limit = 1000             # undo steps kept per buffer

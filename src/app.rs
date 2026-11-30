@@ -856,9 +856,10 @@ impl App {
     }
 
     fn on_paste(&mut self, text: &str) {
-        if let Some((_, prompt)) = self.prompt.as_mut() {
+        if let Some((kind, prompt)) = self.prompt.as_mut() {
             prompt.set_text(format!("{}{text}", prompt.text));
-            self.needs_redraw = true;
+            let kind = kind.clone();
+            self.on_prompt_edited(kind);
             return;
         }
         if self.editor.mode == Mode::Insert {
@@ -1421,7 +1422,9 @@ impl App {
                         }
                     }
                 }
-                _ => {}
+                _ => {
+                    self.editor.clear_substitute_preview();
+                }
             }
         }
         self.needs_redraw = true;
@@ -1462,8 +1465,12 @@ impl App {
                     }
                 }
             }
-            PromptKind::Command
-            | PromptKind::Path
+            PromptKind::Command => {
+                // Live replacements: the buffer shows what the substitution
+                // would produce as the line is typed.
+                self.editor.update_substitute_preview(&text);
+            }
+            PromptKind::Path
             | PromptKind::GotoLine
             | PromptKind::SwitchBuffer
             | PromptKind::Palette
@@ -1478,6 +1485,9 @@ impl App {
 
     /// Enter was pressed.  `item` is the index into the picker's items, if any.
     fn submit_prompt(&mut self, item: Option<usize>) {
+        // The ordinary command runs over the original text: the live preview
+        // is rolled back first.
+        self.editor.clear_substitute_preview();
         let Some((kind, prompt)) = self.prompt.take() else {
             return;
         };

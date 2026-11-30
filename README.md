@@ -96,6 +96,13 @@ While a search is typed, the buffer pans to the match nearest the cursor
 will land, with the cursor itself staying put. `Enter` jumps to the next match
 as usual; `Esc` undoes the preview and returns the view to where it started.
 
+The same live-preview idea serves `:substitute`: while the command line is
+being typed, the buffer shows the replacements (`[editor] live-substitute`,
+on by default) — the would-be result, uncommitted, with the caret staying
+put and the regions that would change wearing the same search-match style.
+`Enter` applies the replacement as usual, as one undo step; `Esc` restores
+the original text and selection exactly.
+
 Insert mode keeps the readline habits that matter while typing code:
 `Ctrl-W` (delete word back), `Ctrl-U` (delete to the line start), `Ctrl-T`
 (indent line), `Shift-Tab` (unindent), `Ctrl-J` (newline) and `Ctrl-O` for a
@@ -268,6 +275,8 @@ expand-tab = true
 line-number = "relative"     # "absolute" | "relative" | "none"
 wrap = false
 markdown-render = true       # draw markdown as formatted text, in place
+live-substitute = true       # while a :substitute is typed, the buffer shows
+                             # the replacements as you type
 
 [status]
 show-mode = true

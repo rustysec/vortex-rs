@@ -939,6 +939,18 @@ fn line_styles(
         }
     }
 
+    // The live substitute preview: the replacement regions the buffer is about
+    // to show, marked the way search matches are — the "this is the current
+    // command's target" cue.
+    for span in &screen.editor.substitute_preview_spans {
+        for (index, entry) in styles.iter_mut().enumerate() {
+            let at = offsets[index];
+            if span.contains(at) {
+                *entry = entry.patch(theme.search_match);
+            }
+        }
+    }
+
     for diagnostic in &buffer.diagnostics {
         let style = diagnostic_style(diagnostic, theme);
         if diagnostic.range.end <= line_start || diagnostic.range.start > line_start + text.len() {
@@ -3256,6 +3268,33 @@ mod tests {
         let notice = screen.notice().expect("the message is the notice");
         draw_notice(&mut buffer, pane_area, &notice, place, status_top, &theme);
         (buffer, pane_area)
+    }
+
+    #[test]
+    fn the_replacement_regions_wear_the_search_match_style() {
+        // While a substitute is being typed, the regions that would change
+        // show the same highlight search matches do: the visual hint of what
+        // the command would do.
+        let mut editor = editor_with("foo bar\nbaz foo\n");
+        editor.update_substitute_preview("%s/foo/baz/g");
+        let (buffer, _) = render_to(72, 8, &editor);
+        let theme = Theme::default();
+
+        let rows: Vec<String> = (0..8).map(|row| row_text(&buffer, row)).collect();
+        let row = rows
+            .iter()
+            .position(|text| text.contains("baz bar"))
+            .expect("the replaced line is drawn") as u16;
+        let col = rows[row as usize]
+            .find("baz bar")
+            .expect("the replacement is drawn");
+        let cell = buffer.cell((col as u16, row)).expect("a cell");
+        assert_eq!(
+            cell.style().fg,
+            theme.search_match.fg,
+            "the replacement region is marked"
+        );
+        assert!(cell.style().has_modifier(Modifier::REVERSED));
     }
 
     #[test]

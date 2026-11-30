@@ -52,6 +52,17 @@ def main():
         body,
     )
 
+    # Live preview: the buffer shows the replacements as the line is typed.
+    # Enter is not pressed yet, so nothing is committed.
+    app.keys(b"gg", 0.3)
+    app.keys(b":", 0.4)
+    app.keys(b"s/bar/zap/g", 0.4)
+    body = app.repaint().dump()
+    check("typing a substitute shows the replacements", "zap bravo" in body, body)
+    app.keys(b"\x1b", 0.3)
+    body = app.repaint().dump()
+    check("Esc restores the original text", "bar bravo" in body, body)
+
     # Visual mode, linewise: select the first two lines, substitute with g.
     app.keys(b"gg\x56j", 0.3)  # gg, V, j (select lines 1-2)
     app.keys(b":", 0.5)  # open the command line over the selection
