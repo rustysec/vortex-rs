@@ -36,8 +36,16 @@ The rest of what CI runs, in the same order — run all of it before committing:
 ```sh
 cargo fmt --all --check
 cargo clippy --all-targets -- -D warnings
+cargo machete   # `cargo install cargo-machete --locked` if it is not on PATH
 cargo test
 ```
+
+`cargo machete` reports declared-but-unused dependencies, which neither `build`
+nor clippy warns about; it is static analysis of `Cargo.toml` against the
+sources, so it needs no compilation. If it flags something you know is used
+(e.g. a crate reached only through a macro), silence that one entry with
+`[package.metadata.cargo-machete] ignored = [...]` rather than dropping the
+check.
 
 `cargo build --release` plus the pty smoke tests (`scripts/smoke*.py`) are for
 changes that touch rendering, input or the terminal; see "Development" in

@@ -30,5 +30,14 @@ jobs:
       - name: Clippy
         run: cargo clippy --all-targets -- -D warnings
 
+      # cargo-machete catches declared-but-unused dependencies, which neither
+      # `cargo build` nor clippy warns about by default.  It is pure static
+      # analysis of Cargo.toml against the sources, so it needs no compilation
+      # and runs in seconds.
+      - name: Unused dependencies
+        run: |
+          cargo install cargo-machete --locked
+          cargo machete
+
       - name: Tests
         run: cargo test
