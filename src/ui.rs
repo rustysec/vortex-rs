@@ -3298,6 +3298,53 @@ mod tests {
     }
 
     #[test]
+    fn a_substitute_preview_keeps_the_comment_colour_past_the_replacement() {
+        // The preview swaps the buffer's text under a syntax tree built for
+        // the old text.  Without a re-parse the highlight runs stop at the
+        // old offsets, and the tail of a lengthened line loses its comment
+        // colour: the text after the match must read exactly like the text
+        // before it.
+        let mut editor = editor_with("// the sorted numbers are printed here\n");
+        let id = editor.current_buffer_id().expect("a buffer");
+        {
+            let buffer = editor.buffer_mut(id).expect("the buffer");
+            buffer.language = crate::lang::by_id("rust").expect("the Rust grammar");
+            assert!(buffer.reparse_now(), "the comment line parses");
+        }
+        // A replacement longer than the pattern: the line grows, so a stale
+        // tree ends the comment run short of the new line end.
+        editor.update_substitute_preview(":s/sorted/arranged/");
+        let (buffer, _) = render_to(72, 8, &editor);
+        let theme = Theme::default();
+        let comment = theme.highlight(crate::syntax::Hl::Comment).fg;
+        let rows: Vec<String> = (0..8).map(|row| row_text(&buffer, row)).collect();
+        let row = rows
+            .iter()
+            .position(|text| text.contains("arranged"))
+            .expect("the previewed line is drawn") as u16;
+        let line = rows[row as usize].clone();
+        let col_of = |needle: &str| -> u16 {
+            let byte = line.find(needle).expect("the text is drawn");
+            line[..byte].chars().count() as u16
+        };
+        let fg_at = |column: u16| buffer.cell((column, row)).expect("a cell").style().fg;
+        assert_eq!(fg_at(col_of("the")), comment, "before the replacement");
+        assert_eq!(
+            fg_at(col_of("arranged")),
+            theme.search_match.fg,
+            "the replacement region is marked"
+        );
+        assert_eq!(fg_at(col_of("numbers")), comment, "after the replacement");
+        // The very last character is the one a stale tree drops: the comment
+        // run used to end where the original, shorter line ended.
+        assert_eq!(
+            fg_at(col_of("here") + 3),
+            comment,
+            "the end of the line: {line:?}"
+        );
+    }
+
+    #[test]
     fn the_notice_keeps_a_clear_row_from_the_status_bar() {
         // Two borders stacked read as one broken line: the card must leave a
         // full row between itself and the bar, on whichever edge the bar is.

@@ -403,11 +403,17 @@ impl Buffer {
 
     /// Replace the rope with `text`, recording nothing: no undo step, no
     /// changed-line marks, no diagnostics remap, no pending incremental-sync
-    /// changes.  Every other field stays as it was — a live `:substitute`
-    /// preview is a temporary text swap, restored byte-for-byte by the same
-    /// call before the real command runs.
+    /// changes.  A live `:substitute` preview is a temporary text swap,
+    /// restored byte-for-byte by the same call before the real command runs.
+    ///
+    /// The syntax tree is the one thing that cannot stay as it was: the
+    /// renderer paints highlight runs from it, and a tree still describing
+    /// the previous text marks the wrong bytes.  A preview that lengthens a
+    /// line would otherwise end the comment run short of the new line end,
+    /// leaving its tail in the default colour — so re-parse to match.
     pub fn replace_text_unrecorded(&mut self, text: &str) {
         self.rope = Rope::from(text);
+        self.reparse_now();
     }
 
     // ---------------------------------------------------------------- edits
