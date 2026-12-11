@@ -26,7 +26,7 @@ use crate::prompt;
 use crate::selection::{Selection, Span};
 use crate::status::{self, Snapshot};
 use crate::syntax;
-use crate::theme::{Theme, Tone};
+use crate::theme::{Theme, Tone, overlay};
 
 /// Most rows a picker preview may take.  A preview is a glance at the selected
 /// row, not a document viewer: past a few lines it would crowd out the list it
@@ -904,14 +904,14 @@ fn line_styles(
     }
     if screen.config.editor.cursorline && focused && selection.cursor_line == Some(line) {
         for style in styles.iter_mut() {
-            *style = style.patch(theme.cursor_line);
+            *style = overlay(*style, theme.cursor_line);
         }
     }
 
     for (index, style) in styles.iter_mut().enumerate() {
         let at = offsets[index];
         if let Some((_, run)) = highlights.iter().find(|(span, _)| span.contains(at)) {
-            *style = style.patch(*run);
+            *style = overlay(*style, *run);
         }
     }
 
@@ -923,7 +923,7 @@ fn line_styles(
         for (index, entry) in styles.iter_mut().enumerate() {
             let at = offsets[index];
             if span.contains(at) {
-                *entry = entry.patch(style);
+                *entry = overlay(*entry, style);
             }
         }
     }
@@ -933,7 +933,7 @@ fn line_styles(
             for (index, entry) in styles.iter_mut().enumerate() {
                 let at = offsets[index];
                 if span.contains(at) {
-                    *entry = entry.patch(theme.search_match);
+                    *entry = overlay(*entry, theme.search_match);
                 }
             }
         }
@@ -946,7 +946,7 @@ fn line_styles(
         for (index, entry) in styles.iter_mut().enumerate() {
             let at = offsets[index];
             if span.contains(at) {
-                *entry = entry.patch(theme.search_match);
+                *entry = overlay(*entry, theme.search_match);
             }
         }
     }
@@ -959,7 +959,7 @@ fn line_styles(
         for (index, entry) in styles.iter_mut().enumerate() {
             let at = offsets[index];
             if diagnostic.range.contains(at) {
-                *entry = entry.patch(style);
+                *entry = overlay(*entry, style);
             }
         }
     }
@@ -1824,7 +1824,7 @@ fn draw_picker(buf: &mut Buffer, screen: Rect, picker: &Picker, theme: &Theme) -
         // The highlighted row is a bar across the column, one step stronger than
         // the buffer's selection: inside a card nothing else is competing with it.
         let base = {
-            let mut style = theme.text.patch(theme.tone(item.tone));
+            let mut style = overlay(theme.text, theme.tone(item.tone));
             if selected {
                 style = style.add_modifier(Modifier::BOLD);
             }
@@ -1842,7 +1842,7 @@ fn draw_picker(buf: &mut Buffer, screen: Rect, picker: &Picker, theme: &Theme) -
                 area.x + 1,
                 y,
                 SELECT_MARKER,
-                theme.picker_selected.patch(theme.picker_cursor),
+                overlay(theme.picker_selected, theme.picker_cursor),
             );
         }
         let label_limit = split_x.saturating_sub(area.x + 3) as usize;
@@ -1997,7 +1997,7 @@ fn draw_file_preview(
             // The hit line gets the cursor-line background so it can be found
             // at a glance without hiding its syntax colours.
             let style = if focused {
-                style.patch(theme.cursor_line)
+                overlay(style, theme.cursor_line)
             } else {
                 style
             };
@@ -2069,7 +2069,7 @@ fn completion_kind_style(kind: Option<u64>, theme: &Theme) -> Style {
         Some(24) => syntax::Hl::Operator,
         _ => return detail,
     };
-    detail.patch(theme.highlight(hl))
+    overlay(detail, theme.highlight(hl))
 }
 
 /// Draw the completion popup hanging off the caret.
@@ -2149,7 +2149,7 @@ fn draw_completion(
                 area.x,
                 y,
                 SELECT_MARKER,
-                theme.picker_selected.patch(theme.picker_cursor),
+                overlay(theme.picker_selected, theme.picker_cursor),
             );
         }
         let limit = area.width.saturating_sub(2) as usize;
@@ -3268,6 +3268,101 @@ mod tests {
         let notice = screen.notice().expect("the message is the notice");
         draw_notice(&mut buffer, pane_area, &notice, place, status_top, &theme);
         (buffer, pane_area)
+    }
+
+    #[test]
+    fn a_search_match_inside_a_comment_leaves_the_tail_reading_alike() {
+        // The match wears the search style, but the comment must resume in its
+        // own colours afterwards — the highlight must not bleed past the match,
+        // and "its own colours" is the whole style, faint and slant included.
+        // Bold and faint are two names for the terminal's one intensity channel,
+        // so a bold match inside faint text could only be painted by resetting
+        // that channel and re-applying the faint afterwards — and a terminal
+        // that holds intensity as a single value answers that reset by dropping
+        // the faint, which left every character after the match undimmed.
+        let mut editor = editor_with("// one two three\n");
+        let id = editor.current_buffer_id().expect("a buffer");
+        {
+            let buffer = editor.buffer_mut(id).expect("the buffer");
+            buffer.language = crate::lang::by_id("rust").expect("the Rust grammar");
+            assert!(buffer.reparse_now(), "the comment line parses");
+        }
+        let _ = editor.set_search("two");
+        assert_eq!(editor.search_matches.len(), 1, "one match");
+        let (buffer, _) = render_to(40, 6, &editor);
+        let theme = Theme::default();
+        let comment = theme.highlight(crate::syntax::Hl::Comment);
+        let rows: Vec<String> = (0..6).map(|row| row_text(&buffer, row)).collect();
+        let row = rows
+            .iter()
+            .position(|text| text.contains("// one two three"))
+            .expect("the comment line is drawn") as u16;
+        let start = rows[row as usize]
+            .find("// one two three")
+            .expect("the comment text") as u16;
+        let style_at = |offset: u16| buffer.cell((start + offset, row)).expect("a cell").style();
+        assert_eq!(style_at(3).fg, comment.fg, "'one' is the comment's colour");
+        assert!(
+            style_at(3)
+                .add_modifier
+                .contains(Modifier::DIM | Modifier::ITALIC),
+            "a comment on a dark background is faint and slanted"
+        );
+        assert_eq!(style_at(7).fg, theme.search_match.fg, "'two' is the match");
+        assert!(
+            style_at(7).add_modifier.contains(Modifier::REVERSED),
+            "and the match is still marked, weight or no weight"
+        );
+        assert!(
+            !style_at(7)
+                .add_modifier
+                .contains(Modifier::BOLD | Modifier::DIM),
+            "one cell, one intensity: bold and faint share a channel"
+        );
+        assert_eq!(
+            style_at(11),
+            style_at(3),
+            "'three' after the match reads exactly like 'one' before it"
+        );
+    }
+
+    #[test]
+    fn bold_inside_a_dim_quote_leaves_the_line_faint() {
+        // The same channel, met from markdown instead: emphasis is bold, a quote
+        // is faint, and the line lost its faint from the emphasis onwards.
+        let text = "> a **bold** word\n";
+        let mut editor = markdown_editor(text);
+        // Park the caret past the text, so the quote is decorated rather than
+        // revealed under the cursor — see [`crate::markdown::LineRender::reveal`].
+        editor.set_cursor(text.len());
+        let (buffer, _) = render_to(60, 8, &editor);
+        let theme = Theme::default();
+        let quote = theme.highlight(crate::syntax::Hl::Comment);
+        let rows: Vec<String> = (0..8).map(|row| row_text(&buffer, row)).collect();
+        let row = rows
+            .iter()
+            .position(|line| line.contains("bold"))
+            .expect("the quote is drawn") as u16;
+        let line = rows[row as usize].clone();
+        let col_of = |needle: &str| -> u16 {
+            let byte = line.find(needle).expect("the text is drawn");
+            line[..byte].chars().count() as u16
+        };
+        assert!(
+            quote.add_modifier.contains(Modifier::DIM),
+            "a quote is faint in this palette, which is what this test is about"
+        );
+        let style_at = |column: u16| buffer.cell((column, row)).expect("a cell").style();
+        assert_eq!(
+            style_at(col_of("bold")).add_modifier,
+            style_at(col_of("a")).add_modifier,
+            "the emphasised span stays as faint as the quote it sits in"
+        );
+        assert_eq!(
+            style_at(col_of("word")),
+            style_at(col_of("a")),
+            "the words after the emphasis read exactly like the words before it"
+        );
     }
 
     #[test]

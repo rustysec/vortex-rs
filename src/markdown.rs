@@ -34,10 +34,14 @@
 
 use ratatui::style::{Modifier, Style};
 
+use crate::theme::overlay;
+
 /// The styles decoration paints with.
 ///
-/// A plain data bag so this module depends on nothing else in the editor: the UI
-/// builds one from the active theme, tests use [`MarkdownStyles::default`].
+/// A plain data bag, so this module holds no theme of its own: the UI builds one
+/// from the active theme, tests use [`MarkdownStyles::default`].  The one thing
+/// decoration takes from [`crate::theme`] is [`overlay`], the rule for painting a
+/// mark over text.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct MarkdownStyles {
     /// Body text.
@@ -481,7 +485,7 @@ fn render(source: &str, block: Block, reveal: bool, styles: &MarkdownStyles) -> 
         Block::Text | Block::Bullet { .. } | Block::Ordered { .. } => styles.text,
         Block::Heading { level } => heading_style(level, styles),
         // A fence line is markup wearing a code style.
-        Block::Code { delimiter: true } => styles.code.patch(styles.marker),
+        Block::Code { delimiter: true } => overlay(styles.code, styles.marker),
         Block::Code { delimiter: false } => styles.code,
         Block::Rule => styles.rule,
         Block::Quote { .. } => styles.quote,
@@ -1150,7 +1154,11 @@ fn walk(
             if let Some(close) = find_run(src, index + run, '`', run) {
                 hide(out, index..index + run, styles.marker);
                 hide(out, close..close + run, styles.marker);
-                patch(&mut out.styles, index + run..close, base.patch(styles.code));
+                patch(
+                    &mut out.styles,
+                    index + run..close,
+                    overlay(base, styles.code),
+                );
                 index = close + run;
                 continue;
             }
@@ -1173,7 +1181,7 @@ fn walk(
             if src.get(bracket) == Some(&'[') {
                 if let Some((label, target)) = link_parts(src, bracket) {
                     patch(&mut out.styles, bracket..label.start, styles.marker);
-                    patch(&mut out.styles, label.clone(), base.patch(styles.link));
+                    patch(&mut out.styles, label.clone(), overlay(base, styles.link));
                     patch(&mut out.styles, label.end..target.end, styles.marker);
                     index = target.end;
                     continue;
@@ -1204,12 +1212,12 @@ fn walk(
 /// the longer the run is.
 fn emphasis_style(marker: char, run: usize, base: Style, styles: &MarkdownStyles) -> Style {
     if marker == '~' {
-        return base.patch(styles.strike);
+        return overlay(base, styles.strike);
     }
     match run {
-        1 => base.patch(styles.italic),
-        2 => base.patch(styles.bold),
-        _ => base.patch(styles.bold).patch(styles.italic),
+        1 => overlay(base, styles.italic),
+        2 => overlay(base, styles.bold),
+        _ => overlay(overlay(base, styles.bold), styles.italic),
     }
 }
 
@@ -1287,7 +1295,7 @@ fn hide(out: &mut LineRender, range: std::ops::Range<usize>, style: Style) {
             }
         }
         if let Some(entry) = out.styles.get_mut(index) {
-            *entry = entry.patch(style);
+            *entry = overlay(*entry, style);
         }
     }
 }
@@ -1296,7 +1304,7 @@ fn hide(out: &mut LineRender, range: std::ops::Range<usize>, style: Style) {
 fn patch(styles: &mut [Style], range: std::ops::Range<usize>, style: Style) {
     for index in range {
         if let Some(entry) = styles.get_mut(index) {
-            *entry = entry.patch(style);
+            *entry = overlay(*entry, style);
         }
     }
 }

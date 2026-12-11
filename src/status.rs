@@ -26,7 +26,7 @@ use ratatui::style::{Color, Modifier, Style};
 use crate::config::{StatusConfig, StatusSeparators};
 use crate::diagnostic::DiagnosticCount;
 use crate::editor::{Editor, StatusLevel};
-use crate::theme::Theme;
+use crate::theme::{Theme, overlay};
 
 /// Angled powerline separators, pointing the way the group grows.
 const SEPARATOR_RIGHT: &str = "\u{e0b0}";
@@ -223,7 +223,7 @@ fn left_sections<'a>(
                 style: if angled {
                     theme.status_mark
                 } else {
-                    theme.label_focused.patch(theme.status)
+                    overlay(theme.label_focused, theme.status)
                 },
                 priority: 2,
                 keep_fill: false,
@@ -420,9 +420,9 @@ impl<'a> Section<'a> {
     /// neighbour a different background; plain mode keeps the semantic style.
     fn painted(&self, fills: Option<[Color; 2]>, index: usize) -> Style {
         match fills {
-            Some(fills) if !self.keep_fill => self
-                .style
-                .patch(Style::default().bg(fills[index % fills.len()])),
+            Some(fills) if !self.keep_fill => {
+                overlay(self.style, Style::default().bg(fills[index % fills.len()]))
+            }
             _ => self.style,
         }
     }

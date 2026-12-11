@@ -129,6 +129,32 @@ fn bold(color: Color) -> Style {
     Style::default().fg(color).add_modifier(Modifier::BOLD)
 }
 
+/// Layer `mark` over `base`, the way a highlight paints over text.
+///
+/// Bold and faint are two names for one thing in a terminal — the intensity
+/// channel, SGR 1, 2 and 22 — so a cell that asks for both gets whichever
+/// answer that particular terminal prefers, and the answer leaks sideways: a
+/// style diff turns bold back into faint by resetting the whole channel and
+/// re-applying what is left (`ESC[27m ESC[22m ESC[2m`), and a terminal holding
+/// intensity as a single value drops the faint it is told to put back.  That is
+/// how a bold search match left every character after it, and only those, in a
+/// dim comment undimmed.
+///
+/// So settle the channel here instead: faint wins.  The weight of the text
+/// underneath is what the eye reads along a line, while the mark's colour, fill
+/// and underline come through untouched — nothing else about a mark changes, and
+/// no two neighbours ever disagree about intensity because of one.
+pub fn overlay(base: Style, mark: Style) -> Style {
+    let mut painted = base.patch(mark);
+    if painted
+        .add_modifier
+        .contains(Modifier::BOLD | Modifier::DIM)
+    {
+        painted.add_modifier.remove(Modifier::BOLD);
+    }
+    painted
+}
+
 /// Parse a colour name.  `None` means "leave it to the terminal".
 pub fn parse_color(text: &str) -> Option<Color> {
     let text = text.trim().to_lowercase();
@@ -382,6 +408,10 @@ impl Theme {
         );
         // Cyan comments are a dark-background habit; on a light background grey
         // is the one that reads as a comment.
+        //
+        // Faint, not a darker colour: the terminal blends it with whatever is
+        // behind the text.  [`overlay`] is what decides how a bold mark landing
+        // on that faint run behaves.
         let mut comment = Style::default()
             .fg(if dark { cyan } else { grey })
             .add_modifier(Modifier::ITALIC);
@@ -708,8 +738,7 @@ impl Theme {
         if self.title_hue_locked {
             return self.overlay_title;
         }
-        self.overlay_title
-            .patch(Style::default().fg(self.card_hue(tone)))
+        overlay(self.overlay_title, Style::default().fg(self.card_hue(tone)))
     }
 
     /// Style for a syntax highlight group.
@@ -755,6 +784,37 @@ mod tests {
         assert_eq!(style.fg, Some(Color::Red));
         assert_eq!(style.bg, Some(Color::Rgb(16, 16, 16)));
         assert!(style.add_modifier.contains(Modifier::BOLD | Modifier::DIM));
+    }
+
+    #[test]
+    fn a_mark_never_leaves_a_cell_asking_for_both_intensities() {
+        let faint = Style::default()
+            .fg(Color::Cyan)
+            .add_modifier(Modifier::ITALIC)
+            .add_modifier(Modifier::DIM);
+        let mark = Style::default()
+            .fg(Color::Yellow)
+            .add_modifier(Modifier::BOLD)
+            .add_modifier(Modifier::REVERSED);
+
+        // The mark keeps its colour and its inversion and gives up its weight.
+        let painted = overlay(faint, mark);
+        assert_eq!(painted.fg, Some(Color::Yellow));
+        assert!(painted.add_modifier.contains(Modifier::DIM));
+        assert!(painted.add_modifier.contains(Modifier::REVERSED));
+        assert!(!painted.add_modifier.contains(Modifier::BOLD));
+
+        // Text that never stated a weight of its own takes the mark's.
+        let plain = overlay(Style::default(), mark);
+        assert!(plain.add_modifier.contains(Modifier::BOLD));
+
+        // A deliberate dim dims bold text rather than standing beside it.
+        let dimmed = overlay(
+            Style::default().add_modifier(Modifier::BOLD),
+            Style::default().add_modifier(Modifier::DIM),
+        );
+        assert!(dimmed.add_modifier.contains(Modifier::DIM));
+        assert!(!dimmed.add_modifier.contains(Modifier::BOLD));
     }
 
     #[test]

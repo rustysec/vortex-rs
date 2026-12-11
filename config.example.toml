@@ -218,6 +218,9 @@ accent = ""
 # colours are terminal names (red, bright-cyan, gray…), "#rrggbb" or "color13".
 # "" keeps the palette value, which is built from your terminal's own 16 ANSI
 # colours — vortex follows the theme rather than shipping one.
+# Bold and dim are the terminal's one intensity channel, so a style that asks
+# for both is drawn dim: a mark that lands on faint text (a comment) marks it
+# with its colour, fill or underline and leaves its weight alone.
 mode-normal = ""
 mode-insert = ""
 mode-visual = ""
